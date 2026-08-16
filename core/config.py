@@ -16,6 +16,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+#: Placeholder shipped by v2.5's .env.example. Kept so an un-edited legacy
+#: .env is still detected as "not configured". Not a credential.
+_TOKEN_PLACEHOLDER = "YOUR_BOT_TOKEN_HERE"  # noqa: S105
+
+
 def _get_bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -109,7 +114,7 @@ class Settings:
 
     @property
     def token_is_configured(self) -> bool:
-        return bool(self.bot_token) and self.bot_token != "YOUR_BOT_TOKEN_HERE"
+        return bool(self.bot_token) and self.bot_token != _TOKEN_PLACEHOLDER
 
     def is_allowed(self, user_id: int) -> bool:
         if self.open_access:
