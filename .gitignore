@@ -42,3 +42,10 @@ tmp_reports/
 *.swp
 *.swo
 .DS_Store
+
+# Tooling caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+data/
