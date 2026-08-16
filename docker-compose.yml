@@ -1,0 +1,35 @@
+version: '3.8'
+
+services:
+  # Telegram Bot Сервис
+  osint-bot:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: osint_telegram_bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./tmp_reports:/tmp/osint_reports
+    networks:
+      - osint-net
+
+  # Опционально: Redis для очередей задач при масштабировании
+  redis:
+    image: redis:7-alpine
+    container_name: osint_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - osint-net
+
+networks:
+  osint-net:
+    driver: bridge
+
+volumes:
+  redis_data:
