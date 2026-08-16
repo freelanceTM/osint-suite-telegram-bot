@@ -1,225 +1,569 @@
+"""Username OSINT.
+
+Audit fixes (Phase 2.1 and 2.4):
+  * The "Fast Async Engine" used naive `status_200` checks against SPA sites
+    (Twitch/TikTok/Pinterest/Spotify/Replit/Twitter/VK/Medium), which return
+    HTTP 200 for non-existent profiles. Verified false positives: the nick
+    `zzqx9v7kkq3nonexistentuser1234` produced 5 "found" profiles.
+    => Every site now declares an explicit detection strategy:
+       - `api_json`     : documented JSON API, presence/absence is authoritative
+       - `status`       : status code check on an endpoint proven to 404
+       - `absence_text` : HTML page + required "not found" marker string
+    Sites that cannot be checked reliably are NOT probed; they are emitted as
+    EXTERNAL_LINK pivots instead of fake hits.
+  * `--json` (an INPUT flag in Sherlock >= 0.15) is replaced with `--output`,
+    return codes and stderr are inspected, and a fallback is announced to the
+    user instead of silently renaming the module.
+  * `clean_username()` destroyed non-ASCII nicknames ("иван" -> ""); input is
+    now validated, not mangled.
+  * `total_scanned` reflects sites actually probed (was hardcoded 400).
+  * Bare `except: pass` replaced with logging + ERROR/RATE_LIMITED records.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import json
 import os
 import re
-import shlex
+import shutil
 import tempfile
 import time
-import aiohttp
-from typing import Optional, Callable
-from core.models import ScanReport, ScanRecord, RecordStatus, TargetType
+from typing import Any
 
-# Major high-value OSINT signatures for fast asynchronous verification
-FAST_SITES = [
-    {"name": "GitHub", "cat": "Dev / Code", "url": "https://github.com/{}", "check_url": "https://api.github.com/users/{}", "type": "status_200"},
-    {"name": "Telegram", "cat": "Messenger", "url": "https://t.me/{}", "check_url": "https://t.me/{}", "type": "tg_check"},
-    {"name": "Reddit", "cat": "Social", "url": "https://www.reddit.com/user/{}", "check_url": "https://www.reddit.com/user/{}/about.json", "type": "status_200"},
-    {"name": "Twitter / X", "cat": "Social", "url": "https://x.com/{}", "check_url": "https://x.com/{}", "type": "status_200"},
-    {"name": "TikTok", "cat": "Video", "url": "https://www.tiktok.com/@{}", "check_url": "https://www.tiktok.com/@{}", "type": "status_200"},
-    {"name": "Pinterest", "cat": "Social", "url": "https://www.pinterest.com/{}/", "check_url": "https://www.pinterest.com/{}/", "type": "status_200"},
-    {"name": "Steam", "cat": "Gaming", "url": "https://steamcommunity.com/id/{}", "check_url": "https://steamcommunity.com/id/{}", "type": "steam_check"},
-    {"name": "Twitch", "cat": "Streaming", "url": "https://www.twitch.tv/{}", "check_url": "https://www.twitch.tv/{}", "type": "status_200"},
-    {"name": "GitLab", "cat": "Dev / Code", "url": "https://gitlab.com/{}", "check_url": "https://gitlab.com/api/v4/users?username={}", "type": "gitlab_api"},
-    {"name": "DockerHub", "cat": "Dev / Code", "url": "https://hub.docker.com/u/{}", "check_url": "https://hub.docker.com/v2/users/{}/", "type": "status_200"},
-    {"name": "Medium", "cat": "Blogging", "url": "https://medium.com/@{}", "check_url": "https://medium.com/@{}", "type": "status_200"},
-    {"name": "Dev.to", "cat": "Dev / Code", "url": "https://dev.to/{}", "check_url": "https://dev.to/api/users/by_username?url={}", "type": "status_200"},
-    {"name": "Spotify", "cat": "Music", "url": "https://open.spotify.com/user/{}", "check_url": "https://open.spotify.com/user/{}", "type": "status_200"},
-    {"name": "SoundCloud", "cat": "Music", "url": "https://soundcloud.com/{}", "check_url": "https://soundcloud.com/{}", "type": "status_200"},
-    {"name": "Chess.com", "cat": "Gaming", "url": "https://www.chess.com/member/{}", "check_url": "https://api.chess.com/pub/player/{}", "type": "status_200"},
-    {"name": "VKontakte", "cat": "Social (RU)", "url": "https://vk.com/{}", "check_url": "https://vk.com/{}", "type": "vk_check"},
-    {"name": "Habr", "cat": "IT / Tech (RU)", "url": "https://habr.com/ru/users/{}/", "check_url": "https://habr.com/ru/users/{}/", "type": "status_200"},
-    {"name": "Patreon", "cat": "Funding", "url": "https://www.patreon.com/{}", "check_url": "https://www.patreon.com/{}", "type": "status_200"},
-    {"name": "BuyMeACoffee", "cat": "Funding", "url": "https://www.buymeacoffee.com/{}", "check_url": "https://www.buymeacoffee.com/{}", "type": "status_200"},
-    {"name": "Linktree", "cat": "Bio / Links", "url": "https://linktr.ee/{}", "check_url": "https://linktr.ee/{}", "type": "status_200"},
-    {"name": "Keybase", "cat": "Crypto / Identity", "url": "https://keybase.io/{}", "check_url": "https://keybase.io/_/api/1.0/user/lookup.json?usernames={}", "type": "keybase_check"},
-    {"name": "HackerNews", "cat": "IT / News", "url": "https://news.ycombinator.com/user?id={}", "check_url": "https://hacker-news.firebaseio.com/v0/user/{}.json", "type": "not_null_json"},
-    {"name": "Disqus", "cat": "Comments", "url": "https://disqus.com/by/{}/", "check_url": "https://disqus.com/by/{}/", "type": "status_200"},
-    {"name": "Vimeo", "cat": "Video", "url": "https://vimeo.com/{}", "check_url": "https://vimeo.com/{}", "type": "status_200"},
-    {"name": "Dribbble", "cat": "Design", "url": "https://dribbble.com/{}", "check_url": "https://dribbble.com/{}", "type": "status_200"},
-    {"name": "Behance", "cat": "Design", "url": "https://www.behance.net/{}", "check_url": "https://www.behance.net/{}", "type": "status_200"},
-    {"name": "Pastebin", "cat": "Paste / Code", "url": "https://pastebin.com/u/{}", "check_url": "https://pastebin.com/u/{}", "type": "status_200"},
-    {"name": "Codeforces", "cat": "Competitive Coding", "url": "https://codeforces.com/profile/{}", "check_url": "https://codeforces.com/api/user.info?handles={}", "type": "codeforces_check"},
-    {"name": "LeetCode", "cat": "Competitive Coding", "url": "https://leetcode.com/u/{}/", "check_url": "https://leetcode.com/u/{}/", "type": "status_200"},
-    {"name": "Replit", "cat": "Dev / Cloud", "url": "https://replit.com/@{}", "check_url": "https://replit.com/@{}", "type": "status_200"},
+import aiohttp
+
+from core.config import get_settings
+from core.http import get_session, request_kwargs
+from core.logging_conf import get_logger
+from core.models import RecordStatus, ScanRecord, ScanReport, TargetType
+from modules.base import BaseScanner
+
+logger = get_logger(__name__)
+
+USERNAME_RE = re.compile(r"^[\w.\-]{1,64}$", re.UNICODE)
+
+# --- Site catalogue -----------------------------------------------------------
+# Only checks with a deterministic negative signal are probed.
+VERIFIED_SITES: list[dict[str, Any]] = [
+    {
+        "name": "GitHub",
+        "cat": "Dev / Code",
+        "url": "https://github.com/{u}",
+        "check": "https://api.github.com/users/{u}",
+        "method": "api_json",
+        "found_status": 200,
+        "absent_status": 404,
+        "extract": ("name", "public_repos", "created_at"),
+    },
+    {
+        "name": "GitLab",
+        "cat": "Dev / Code",
+        "url": "https://gitlab.com/{u}",
+        "check": "https://gitlab.com/api/v4/users?username={u}",
+        "method": "api_list_nonempty",
+    },
+    {
+        "name": "Reddit",
+        "cat": "Social",
+        "url": "https://www.reddit.com/user/{u}",
+        "check": "https://www.reddit.com/user/{u}/about.json",
+        "method": "api_json",
+        "found_status": 200,
+        "absent_status": 404,
+        "json_absent_keys": ("error",),
+    },
+    {
+        "name": "HackerNews",
+        "cat": "IT / News",
+        "url": "https://news.ycombinator.com/user?id={u}",
+        "check": "https://hacker-news.firebaseio.com/v0/user/{u}.json",
+        "method": "api_json_not_null",
+    },
+    {
+        "name": "Chess.com",
+        "cat": "Gaming",
+        "url": "https://www.chess.com/member/{u}",
+        "check": "https://api.chess.com/pub/player/{u}",
+        "method": "api_json",
+        "found_status": 200,
+        "absent_status": 404,
+    },
+    {
+        "name": "Codeforces",
+        "cat": "Competitive Coding",
+        "url": "https://codeforces.com/profile/{u}",
+        "check": "https://codeforces.com/api/user.info?handles={u}",
+        "method": "api_json_status_ok",
+    },
+    {
+        "name": "Keybase",
+        "cat": "Crypto / Identity",
+        "url": "https://keybase.io/{u}",
+        "check": "https://keybase.io/_/api/1.0/user/lookup.json?usernames={u}",
+        "method": "api_keybase",
+    },
+    {
+        "name": "DockerHub",
+        "cat": "Dev / Code",
+        "url": "https://hub.docker.com/u/{u}",
+        "check": "https://hub.docker.com/v2/users/{u}/",
+        "method": "api_json",
+        "found_status": 200,
+        "absent_status": 404,
+    },
+    {
+        "name": "Dev.to",
+        "cat": "Dev / Code",
+        "url": "https://dev.to/{u}",
+        "check": "https://dev.to/api/users/by_username?url={u}",
+        "method": "api_json",
+        "found_status": 200,
+        "absent_status": 404,
+    },
+    {
+        "name": "Telegram",
+        "cat": "Messenger",
+        "url": "https://t.me/{u}",
+        "check": "https://t.me/{u}",
+        "method": "absence_text",
+        # t.me always returns 200; a non-existent handle renders this exact string.
+        "absent_markers": ("If you have <strong>Telegram</strong>, you can contact",),
+        "present_markers": ("tgme_page_title", "tgme_page_photo"),
+    },
+    {
+        "name": "Steam",
+        "cat": "Gaming",
+        "url": "https://steamcommunity.com/id/{u}",
+        "check": "https://steamcommunity.com/id/{u}/?xml=1",
+        "method": "absence_text",
+        "absent_markers": ("The specified profile could not be found",),
+        "present_markers": ("<steamID>",),
+    },
+    {
+        "name": "SoundCloud",
+        "cat": "Music",
+        "url": "https://soundcloud.com/{u}",
+        "check": "https://soundcloud.com/{u}",
+        "method": "status",
+        "found_status": 200,
+        "absent_status": 404,
+    },
+    {
+        "name": "Pastebin",
+        "cat": "Paste / Code",
+        "url": "https://pastebin.com/u/{u}",
+        "check": "https://pastebin.com/u/{u}",
+        "method": "absence_text",
+        "absent_markers": ("Not Found (#404)", "This user does not exist"),
+        "present_markers": ("Public Pastes",),
+    },
+    {
+        "name": "Habr",
+        "cat": "IT / Tech (RU)",
+        "url": "https://habr.com/ru/users/{u}/",
+        "check": "https://habr.com/kek/v2/publication/user/{u}/card",
+        "method": "api_json",
+        "found_status": 200,
+        "absent_status": 404,
+    },
 ]
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8"
-}
+# Reliable negative detection is not available (SPA / anti-bot / login walls).
+# The audit's core complaint: these produced the false positives. They are now
+# pivot links, never "found".
+PIVOT_SITES: list[dict[str, str]] = [
+    {
+        "name": "Twitter / X",
+        "cat": "Social",
+        "url": "https://x.com/{u}",
+        "why": "anti-bot, отдаёт 200 на любой профиль",
+    },
+    {
+        "name": "TikTok",
+        "cat": "Video",
+        "url": "https://www.tiktok.com/@{u}",
+        "why": "SPA, 200 на несуществующий аккаунт",
+    },
+    {"name": "Twitch", "cat": "Streaming", "url": "https://www.twitch.tv/{u}", "why": "SPA, требуется GQL-токен"},
+    {"name": "Pinterest", "cat": "Social", "url": "https://www.pinterest.com/{u}/", "why": "SPA, 200 на 404"},
+    {"name": "Spotify", "cat": "Music", "url": "https://open.spotify.com/user/{u}", "why": "нужен OAuth"},
+    {"name": "Replit", "cat": "Dev / Cloud", "url": "https://replit.com/@{u}", "why": "SPA, 200 на 404"},
+    {"name": "VKontakte", "cat": "Social (RU)", "url": "https://vk.com/{u}", "why": "нужен API-токен"},
+    {"name": "Medium", "cat": "Blogging", "url": "https://medium.com/@{u}", "why": "редиректы, 200 на 404"},
+    {"name": "Instagram", "cat": "Social", "url": "https://www.instagram.com/{u}/", "why": "требуется авторизация"},
+    {"name": "LinkedIn", "cat": "Professional", "url": "https://www.linkedin.com/in/{u}", "why": "жёсткий анти-бот"},
+]
 
 
-class UsernameScanner:
+class UsernameScanner(BaseScanner):
+    name = "Username Scanner"
+    target_type = TargetType.USERNAME
+
+    # --- validation ---------------------------------------------------------
     @staticmethod
-    def clean_username(username: str) -> str:
-        return re.sub(r'[^a-zA-Z0-9._-]', '', username.strip())
+    def validate_username(username: str) -> str:
+        """Validate instead of silently mangling (audit: 'иван' -> '' -> scanning root URLs)."""
+        candidate = (username or "").strip().lstrip("@")
+        if not candidate:
+            raise ValueError("Пустой никнейм")
+        if len(candidate) > 64:
+            raise ValueError("Никнейм длиннее 64 символов")
+        if not USERNAME_RE.match(candidate):
+            raise ValueError(
+                "Никнейм может содержать только буквы, цифры, точку, дефис и подчёркивание "
+                "(пробелы и спецсимволы недопустимы)"
+            )
+        return candidate
 
-    @classmethod
-    async def scan_fast(cls, username: str, progress_cb: Optional[Callable[[int, int], None]] = None) -> ScanReport:
-        """
-        Ultra-fast asynchronous scanner checking top high-value services concurrently in 2-4 seconds.
-        """
-        cleaned = cls.clean_username(username)
-        start_time = time.time()
-        report = ScanReport(
-            scan_id=f"usr_fast_{int(start_time)}",
-            target=cleaned,
-            target_type=TargetType.USERNAME,
-            module_name="Fast Async Username Scanner (Top Sites)",
-            total_scanned=len(FAST_SITES)
+    # --- fast engine --------------------------------------------------------
+    async def scan_fast(self, username: str, owner_id: int | None = None) -> ScanReport:
+        cleaned = self.validate_username(username)
+        started = time.time()
+        report = self.new_report(
+            cleaned, owner_id, module_name=f"Fast Async Engine ({len(VERIFIED_SITES)} проверяемых источников)"
         )
 
-        semaphore = asyncio.Semaphore(15)
-        completed_count = 0
+        semaphore = asyncio.Semaphore(10)
+        session = await get_session()
 
-        async with aiohttp.ClientSession(headers=HEADERS, timeout=aiohttp.ClientTimeout(total=6.0)) as session:
-            async def check_site(site: dict):
-                nonlocal completed_count
-                site_url = site["url"].format(cleaned)
-                check_url = site["check_url"].format(cleaned)
-                site_type = site.get("type", "status_200")
-                
-                async with semaphore:
-                    try:
-                        req_start = time.time()
-                        async with session.get(check_url, allow_redirects=True) as resp:
-                            req_time = (time.time() - req_start) * 1000
-                            body = await resp.text(errors="ignore")
-                            status_code = resp.status
-                            
-                            is_found = False
-                            details = {}
+        async def probe(site: dict[str, Any]) -> None:
+            async with semaphore:
+                await self._probe_site(session, site, cleaned, report)
 
-                            if site_type == "status_200":
-                                if status_code == 200:
-                                    is_found = True
-                            elif site_type == "tg_check":
-                                # Telegram t.me page check
-                                if status_code == 200 and "tgme_page_extra" in body and not "If you have Telegram, you can contact" in body and not "tgme_page_action" in body:
-                                    is_found = True
-                                elif status_code == 200 and ("tgme_page_title" in body or "extra" in body):
-                                    if "tgme_page_description" in body or "tgme_action_button_new" in body:
-                                        is_found = True
-                            elif site_type == "steam_check":
-                                if status_code == 200 and "The specified profile could not be found" not in body:
-                                    is_found = True
-                            elif site_type == "vk_check":
-                                if status_code == 200 and "Страница удалена" not in body and "Page not found" not in body:
-                                    is_found = True
-                            elif site_type == "gitlab_api":
-                                if status_code == 200:
-                                    try:
-                                        data = json.loads(body)
-                                        if isinstance(data, list) and len(data) > 0:
-                                            is_found = True
-                                            details["name"] = data[0].get("name")
-                                    except:
-                                        pass
-                            elif site_type == "keybase_check":
-                                if status_code == 200:
-                                    try:
-                                        data = json.loads(body)
-                                        if data.get("status", {}).get("code") == 0 and data.get("them", [None])[0]:
-                                            is_found = True
-                                    except:
-                                        pass
-                            elif site_type == "codeforces_check":
-                                if status_code == 200 and '"status":"OK"' in body:
-                                    is_found = True
-                            elif site_type == "not_null_json":
-                                if status_code == 200 and body.strip() != "null" and len(body.strip()) > 2:
-                                    is_found = True
+        await asyncio.gather(*(probe(site) for site in VERIFIED_SITES), return_exceptions=True)
 
-                            if is_found:
-                                record = ScanRecord(
-                                    source=site["name"],
-                                    category=site["cat"],
-                                    url=site_url,
-                                    status=RecordStatus.FOUND,
-                                    http_status=status_code,
-                                    response_time_ms=round(req_time, 1),
-                                    details=details
-                                )
-                                report.add_record(record)
+        report.total_scanned = len(VERIFIED_SITES)
 
-                    except Exception as e:
-                        pass
-                    finally:
-                        completed_count += 1
-                        if progress_cb:
-                            progress_cb(completed_count, len(FAST_SITES))
-
-            tasks = [check_site(site) for site in FAST_SITES]
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        report.execution_time_seconds = round(time.time() - start_time, 2)
-        return report
-
-    @classmethod
-    async def scan_sherlock(cls, username: str) -> ScanReport:
-        """
-        Deep Sherlock scan across 400+ social and web platforms using Sherlock CLI.
-        """
-        cleaned = cls.clean_username(username)
-        start_time = time.time()
-        report = ScanReport(
-            scan_id=f"usr_sher_{int(start_time)}",
-            target=cleaned,
-            target_type=TargetType.USERNAME,
-            module_name="Sherlock Deep Scanner (400+ Sites)",
-            total_scanned=400
-        )
-
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp_file:
-            tmp_json_path = tmp_file.name
-
-        try:
-            # Run sherlock CLI
-            cmd = f"sherlock {shlex.quote(cleaned)} --json {shlex.quote(tmp_json_path)} --timeout 4 --print-found --no-color"
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+        for pivot in PIVOT_SITES:
+            report.add_record(
+                ScanRecord(
+                    source=pivot["name"],
+                    category=pivot["cat"],
+                    url=pivot["url"].format(u=cleaned),
+                    status=RecordStatus.EXTERNAL_LINK,
+                    title=f"Проверить вручную — {pivot['why']}",
+                    details={"reason": pivot["why"]},
+                )
             )
 
+        report.metadata["verified_sources"] = len(VERIFIED_SITES)
+        report.metadata["pivot_links"] = len(PIVOT_SITES)
+        report.execution_time_seconds = round(time.time() - started, 2)
+        return report
+
+    async def _probe_site(
+        self, session: aiohttp.ClientSession, site: dict[str, Any], username: str, report: ScanReport
+    ) -> None:
+        check_url = site["check"].format(u=username)
+        profile_url = site["url"].format(u=username)
+        started = time.time()
+        settings = get_settings()
+
+        try:
+            kwargs = request_kwargs(
+                allow_redirects=site.get("method") != "status",
+                timeout=aiohttp.ClientTimeout(total=settings.http_timeout),
+            )
+            async with session.get(check_url, **kwargs) as resp:
+                elapsed_ms = round((time.time() - started) * 1000, 1)
+                status = resp.status
+                body = await resp.text(errors="ignore")
+
+                if status == 429:
+                    report.add_record(
+                        ScanRecord(
+                            source=site["name"],
+                            category=site["cat"],
+                            url=profile_url,
+                            status=RecordStatus.RATE_LIMITED,
+                            title="Источник ограничил частоту запросов (HTTP 429) — результат неизвестен",
+                            http_status=status,
+                        )
+                    )
+                    return
+
+                verdict, details = self._evaluate(site, status, body)
+
+                if verdict is True:
+                    report.add_record(
+                        ScanRecord(
+                            source=site["name"],
+                            category=site["cat"],
+                            url=profile_url,
+                            status=RecordStatus.FOUND,
+                            title=f"Профиль подтверждён ({site['method']})",
+                            http_status=status,
+                            response_time_ms=elapsed_ms,
+                            confidence="high",
+                            details=details,
+                        )
+                    )
+                elif verdict is None:
+                    report.add_record(
+                        ScanRecord(
+                            source=site["name"],
+                            category=site["cat"],
+                            url=profile_url,
+                            status=RecordStatus.ERROR,
+                            title=f"Неоднозначный ответ источника (HTTP {status}) — требуется ручная проверка",
+                            http_status=status,
+                        )
+                    )
+        except TimeoutError:
+            logger.info("Timeout while probing %s for %s", site["name"], username)
+            report.add_record(
+                ScanRecord(
+                    source=site["name"],
+                    category=site["cat"],
+                    url=profile_url,
+                    status=RecordStatus.ERROR,
+                    title="Таймаут запроса — результат неизвестен",
+                )
+            )
+        except aiohttp.ClientError as exc:
+            logger.info("Network error probing %s: %s", site["name"], exc)
+            report.add_record(
+                ScanRecord(
+                    source=site["name"],
+                    category=site["cat"],
+                    url=profile_url,
+                    status=RecordStatus.ERROR,
+                    title=f"Сетевая ошибка: {type(exc).__name__}",
+                )
+            )
+
+    @staticmethod
+    def _evaluate(site: dict[str, Any], status: int, body: str) -> tuple[bool | None, dict[str, Any]]:
+        """Return (True found / False absent / None inconclusive, details)."""
+        method = site["method"]
+        details: dict[str, Any] = {}
+
+        if method in {"api_json", "status"}:
+            if status == site.get("found_status", 200):
+                if method == "api_json" and site.get("json_absent_keys"):
+                    try:
+                        data = json.loads(body)
+                        if isinstance(data, dict) and any(k in data for k in site["json_absent_keys"]):
+                            return False, details
+                    except json.JSONDecodeError:
+                        return None, details
+                if method == "api_json" and site.get("extract"):
+                    try:
+                        data = json.loads(body)
+                        if isinstance(data, dict):
+                            details = {k: data.get(k) for k in site["extract"] if data.get(k) is not None}
+                    except json.JSONDecodeError:
+                        pass
+                return True, details
+            if status == site.get("absent_status", 404):
+                return False, details
+            return None, details
+
+        if method == "api_list_nonempty":
+            if status != 200:
+                return None if status != 404 else False, details
             try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120.0)
-            except asyncio.TimeoutError:
+                data = json.loads(body)
+            except json.JSONDecodeError:
+                return None, details
+            if isinstance(data, list) and data:
+                details = {"name": data[0].get("name"), "id": data[0].get("id")}
+                return True, details
+            return False, details
+
+        if method == "api_json_not_null":
+            if status != 200:
+                return None, details
+            stripped = body.strip()
+            if stripped in {"", "null"}:
+                return False, details
+            try:
+                data = json.loads(stripped)
+            except json.JSONDecodeError:
+                return None, details
+            if data:
+                if isinstance(data, dict):
+                    details = {"karma": data.get("karma"), "created": data.get("created")}
+                return True, details
+            return False, details
+
+        if method == "api_json_status_ok":
+            if status == 400:
+                return False, details
+            if status != 200:
+                return None, details
+            try:
+                data = json.loads(body)
+            except json.JSONDecodeError:
+                return None, details
+            if data.get("status") == "OK" and data.get("result"):
+                first = data["result"][0]
+                details = {"rating": first.get("rating"), "rank": first.get("rank")}
+                return True, details
+            return False, details
+
+        if method == "api_keybase":
+            if status != 200:
+                return None, details
+            try:
+                data = json.loads(body)
+            except json.JSONDecodeError:
+                return None, details
+            them = data.get("them") or []
+            if data.get("status", {}).get("code") == 0 and them and them[0]:
+                return True, details
+            return False, details
+
+        if method == "absence_text":
+            if status == 404:
+                return False, details
+            if status != 200:
+                return None, details
+            for marker in site.get("absent_markers", ()):
+                if marker in body:
+                    return False, details
+            present = site.get("present_markers", ())
+            if present and not any(marker in body for marker in present):
+                return False, details
+            return True, details
+
+        return None, details
+
+    # --- sherlock -----------------------------------------------------------
+    @staticmethod
+    def sherlock_available() -> bool:
+        return shutil.which("sherlock") is not None
+
+    async def scan_sherlock(self, username: str, owner_id: int | None = None) -> ScanReport:
+        cleaned = self.validate_username(username)
+        settings = get_settings()
+        started = time.time()
+        report = self.new_report(cleaned, owner_id, module_name="Sherlock Deep Scan")
+
+        if not settings.enable_sherlock or not self.sherlock_available():
+            logger.warning("Sherlock is not installed/enabled; degrading to fast engine")
+            fallback = await self.scan_fast(cleaned, owner_id)
+            fallback.add_warning(
+                "Sherlock недоступен (не установлен или отключён). Использован быстрый движок — "
+                f"{len(VERIFIED_SITES)} проверяемых источников вместо каталога Sherlock."
+            )
+            fallback.module_name = "Fast Async Engine (fallback вместо Sherlock)"
+            return fallback
+
+        workdir = tempfile.mkdtemp(prefix="sherlock-")
+        out_path = os.path.join(workdir, f"{cleaned}.txt")
+        try:
+            # `--output` writes results; `--json` is an INPUT file in Sherlock >= 0.15.
+            cmd = [
+                "sherlock",
+                cleaned,
+                "--output",
+                out_path,
+                "--timeout",
+                "5",
+                "--print-found",
+                "--no-color",
+            ]
+            proc = await asyncio.create_subprocess_exec(  # no shell => no injection class
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=workdir,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=settings.sherlock_timeout)
+            except TimeoutError:
                 proc.kill()
-                report.error_message = "Таймаут сканирования Sherlock (превышено 120 сек)"
-                report.execution_time_seconds = round(time.time() - start_time, 2)
+                await proc.wait()
+                report.error_message = f"Таймаут Sherlock ({settings.sherlock_timeout} с)"
+                report.add_warning("Sherlock не завершился вовремя — результаты неполные.")
+                report.execution_time_seconds = round(time.time() - started, 2)
                 return report
 
-            if os.path.exists(tmp_json_path) and os.path.getsize(tmp_json_path) > 0:
-                try:
-                    with open(tmp_json_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    
-                    report.total_scanned = len(data)
-                    for site_name, site_data in data.items():
-                        if isinstance(site_data, dict) and site_data.get("status") == "CLAIMED":
-                            record = ScanRecord(
-                                source=site_name,
-                                category="Web / Social",
-                                url=site_data.get("url_user"),
-                                status=RecordStatus.FOUND,
-                                response_time_ms=site_data.get("response_time_ms")
-                            )
-                            report.add_record(record)
-                except Exception as e:
-                    report.error_message = f"Ошибка разбора JSON Sherlock: {str(e)}"
-            else:
-                # Fallback to fast scan if Sherlock failed or produced no output
-                fast_report = await cls.scan_fast(cleaned)
-                fast_report.module_name = "Sherlock Fallback (Fast Async Engine)"
-                return fast_report
+            stderr_text = stderr_b.decode("utf-8", errors="ignore").strip()
+            if proc.returncode != 0:
+                logger.error("Sherlock exited with %s: %s", proc.returncode, stderr_text[:500])
+                fallback = await self.scan_fast(cleaned, owner_id)
+                fallback.add_warning(
+                    f"Sherlock завершился с ошибкой (код {proc.returncode}). Использован быстрый движок — охват меньше."
+                )
+                fallback.module_name = "Fast Async Engine (fallback вместо Sherlock)"
+                return fallback
 
-        except Exception as e:
-            report.error_message = f"Ошибка запуска Sherlock: {str(e)}"
+            urls = self._parse_sherlock_output(out_path, stdout_b.decode("utf-8", errors="ignore"))
+            if not urls:
+                fallback = await self.scan_fast(cleaned, owner_id)
+                fallback.add_warning(
+                    "Sherlock не вернул результатов (возможно, изменился формат вывода). Использован быстрый движок."
+                )
+                fallback.module_name = "Fast Async Engine (fallback вместо Sherlock)"
+                return fallback
+
+            for site_name, url in urls:
+                report.add_record(
+                    ScanRecord(
+                        source=site_name,
+                        category="Web / Social (Sherlock)",
+                        url=url,
+                        status=RecordStatus.FOUND,
+                        title="Найдено Sherlock",
+                        confidence="high",
+                    )
+                )
+            report.total_scanned = len(urls)
+            report.metadata["engine"] = "sherlock-cli"
+            if stderr_text:
+                report.metadata["stderr_tail"] = stderr_text[-300:]
+
+        except FileNotFoundError:
+            fallback = await self.scan_fast(cleaned, owner_id)
+            fallback.add_warning("Sherlock не найден в PATH. Использован быстрый движок.")
+            fallback.module_name = "Fast Async Engine (fallback вместо Sherlock)"
+            return fallback
+        except OSError as exc:
+            logger.exception("Sherlock launch failed")
+            report.error_message = f"Ошибка запуска Sherlock: {exc}"
         finally:
-            if os.path.exists(tmp_json_path):
-                os.remove(tmp_json_path)
+            shutil.rmtree(workdir, ignore_errors=True)
 
-        report.execution_time_seconds = round(time.time() - start_time, 2)
+        report.execution_time_seconds = round(time.time() - started, 2)
         return report
+
+    @staticmethod
+    def _parse_sherlock_output(out_path: str, stdout_text: str) -> list[tuple[str, str]]:
+        """Sherlock writes '[+] Site: URL' lines to the txt file and stdout."""
+        pattern = re.compile(r"^\s*\[\+\]\s*([^:]+):\s*(https?://\S+)\s*$", re.MULTILINE)
+        text = ""
+        if os.path.exists(out_path):
+            try:
+                with open(out_path, encoding="utf-8", errors="ignore") as handle:
+                    text = handle.read()
+            except OSError as exc:
+                logger.warning("Cannot read Sherlock output %s: %s", out_path, exc)
+        combined = f"{text}\n{stdout_text}"
+        seen: dict[str, str] = {}
+        for match in pattern.finditer(combined):
+            site, url = match.group(1).strip(), match.group(2).strip()
+            seen.setdefault(site, url)
+        # Plain URL-only lines (older/newer formats)
+        if not seen:
+            for line in combined.splitlines():
+                line = line.strip()
+                if line.startswith("http"):
+                    host = re.sub(r"^https?://(www\.)?", "", line).split("/")[0]
+                    seen.setdefault(host, line)
+        return sorted(seen.items())
+
+    # --- BaseScanner --------------------------------------------------------
+    async def scan(
+        self,
+        target: str,
+        *,
+        mode: str = "fast",
+        extra_data: Any | None = None,
+        owner_id: int | None = None,
+    ) -> ScanReport:
+        if mode == "sherlock":
+            return await self.scan_sherlock(target, owner_id)
+        return await self.scan_fast(target, owner_id)

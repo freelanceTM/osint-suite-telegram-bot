@@ -1,169 +1,244 @@
+"""EXIF / image intelligence.
+
+Audit fixes:
+  * S14 — no size limit and no `Image.MAX_IMAGE_PIXELS` guard (decompression
+    bomb). Both are enforced now.
+  * Phase 2.5 — Telegram strips EXIF from compressed photos, but the bot still
+    reported "Найдено: 4" (file properties + three static links), creating the
+    illusion of analysis. Reverse-image links are now EXTERNAL_LINK (not
+    counted), and the report explicitly says when no EXIF was present and why.
+  * Phase 2.8 — total_scanned counts the metadata groups actually inspected.
+"""
+
+from __future__ import annotations
+
 import io
 import time
-from typing import Optional, Dict, Any
-from PIL import Image, ExifTags
-from core.models import ScanReport, ScanRecord, RecordStatus, TargetType
+from typing import Any
+
+from PIL import ExifTags, Image, UnidentifiedImageError
+
+from core.config import get_settings
+from core.logging_conf import get_logger
+from core.models import RecordStatus, ScanRecord, ScanReport, TargetType
+from modules.base import BaseScanner
+
+logger = get_logger(__name__)
 
 
-class ExifScanner:
+class ImageTooLargeError(ValueError):
+    pass
+
+
+class ExifScanner(BaseScanner):
+    name = "EXIF & Image Intelligence"
+    target_type = TargetType.EXIF
+
     @staticmethod
-    def _convert_to_degrees(value):
-        """Helper function to convert the GPS coordinates stored in the EXIF to degrees in float format"""
+    def _to_degrees(value: Any) -> float | None:
         try:
-            d = float(value[0])
-            m = float(value[1])
-            s = float(value[2])
-            return d + (m / 60.0) + (s / 3600.0)
-        except Exception:
-            return 0.0
+            d, m, s = (float(v) for v in value[:3])
+        except (TypeError, ValueError, IndexError, ZeroDivisionError):
+            return None
+        return d + (m / 60.0) + (s / 3600.0)
 
-    @classmethod
-    def extract_exif(cls, image_bytes: bytes, filename: str = "image.jpg") -> ScanReport:
-        start_time = time.time()
-        report = ScanReport(
-            scan_id=f"exif_{int(start_time)}",
-            target=filename,
-            target_type=TargetType.EXIF,
-            module_name="ExifTool & Image Intelligence (PimEyes/GPS)",
-            total_scanned=8
-        )
+    async def scan(
+        self,
+        target: str,
+        *,
+        mode: str = "fast",
+        extra_data: Any | None = None,
+        owner_id: int | None = None,
+    ) -> ScanReport:
+        return self.extract_exif(extra_data if isinstance(extra_data, bytes) else b"", target, owner_id)
+
+    def extract_exif(self, image_bytes: bytes, filename: str = "image.jpg", owner_id: int | None = None) -> ScanReport:
+        settings = get_settings()
+        started = time.time()
+        report = self.new_report(filename, owner_id, module_name="EXIF & Image Intelligence (Pillow)")
+
+        if not image_bytes:
+            report.error_message = "Файл изображения не передан."
+            report.execution_time_seconds = round(time.time() - started, 2)
+            return report
+
+        # S14: hard size cap before decoding.
+        if len(image_bytes) > settings.max_image_bytes:
+            report.error_message = (
+                f"Файл слишком большой: {len(image_bytes) // 1024} КБ (лимит {settings.max_image_bytes // 1024} КБ)."
+            )
+            report.execution_time_seconds = round(time.time() - started, 2)
+            return report
+
+        previous_limit = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = settings.max_image_pixels  # decompression-bomb guard
+        groups_checked = 0
+        exif_found = False
 
         try:
             image = Image.open(io.BytesIO(image_bytes))
-            raw_exif = image.getexif()
+            image.verify()  # detects truncated/corrupt files cheaply
+            image = Image.open(io.BytesIO(image_bytes))  # re-open: verify() consumes the file
 
+            groups_checked += 1
             metadata = {
                 "format": image.format,
                 "mode": image.mode,
                 "dimensions": f"{image.width}x{image.height}",
-                "size_kb": round(len(image_bytes) / 1024, 2)
+                "size_kb": round(len(image_bytes) / 1024, 2),
             }
+            report.add_record(
+                ScanRecord(
+                    source="Свойства файла",
+                    category="Image Specs",
+                    status=RecordStatus.FOUND,
+                    title=f"{image.format} {image.width}x{image.height} px ({metadata['size_kb']} КБ)",
+                    confidence="high",
+                    details=metadata,
+                )
+            )
 
-            # Basic image info record
-            report.add_record(ScanRecord(
-                source="Базовые свойства файла",
-                category="Image Specs",
-                status=RecordStatus.FOUND,
-                title=f"Формат: {image.format} | Разрешение: {image.width}x{image.height} px ({metadata['size_kb']} KB)",
-                details=metadata
-            ))
-
-            exif_dict = {}
-            gps_info = {}
+            raw_exif = image.getexif()
+            exif_dict: dict[str, Any] = {}
+            gps_info: dict[str, Any] = {}
 
             if raw_exif:
                 for tag_id, value in raw_exif.items():
                     tag = ExifTags.TAGS.get(tag_id, tag_id)
-                    # Handle GPS IFD
                     if tag == "GPSInfo":
-                        for t in value:
-                            sub_tag = ExifTags.GPSTAGS.get(t, t)
-                            gps_info[sub_tag] = value[t]
-                    else:
-                        # Clean value if string or numbers
-                        if isinstance(value, (str, int, float)):
-                            exif_dict[str(tag)] = value
-                        elif isinstance(value, bytes):
-                            exif_dict[str(tag)] = value.decode('utf-8', errors='ignore')
+                        try:
+                            for sub_id in value:
+                                gps_info[ExifTags.GPSTAGS.get(sub_id, sub_id)] = value[sub_id]
+                        except (TypeError, KeyError) as exc:
+                            logger.info("Malformed GPSInfo block: %s", exc)
+                    elif isinstance(value, (str, int, float)):
+                        exif_dict[str(tag)] = value
+                    elif isinstance(value, bytes):
+                        exif_dict[str(tag)] = value.decode("utf-8", errors="ignore")
 
-                # Camera & Hardware info
-                camera_make = exif_dict.get("Make", "")
-                camera_model = exif_dict.get("Model", "")
-                software = exif_dict.get("Software", "")
-                datetime_taken = exif_dict.get("DateTime", exif_dict.get("DateTimeOriginal", ""))
+            camera_make = str(exif_dict.get("Make", "")).strip()
+            camera_model = str(exif_dict.get("Model", "")).strip()
+            software = str(exif_dict.get("Software", "")).strip()
+            taken_at = str(exif_dict.get("DateTime", exif_dict.get("DateTimeOriginal", ""))).strip()
 
-                if camera_make or camera_model:
-                    report.add_record(ScanRecord(
-                        source="Оборудование и Камера",
+            groups_checked += 1
+            if camera_make or camera_model:
+                exif_found = True
+                report.add_record(
+                    ScanRecord(
+                        source="Оборудование и камера",
                         category="Device Metadata",
                         status=RecordStatus.FOUND,
                         title=f"Устройство: {camera_make} {camera_model}".strip(),
-                        details={
-                            "make": camera_make,
-                            "model": camera_model,
-                            "software": software,
-                            "datetime": datetime_taken
-                        }
-                    ))
+                        confidence="high",
+                        details={"make": camera_make, "model": camera_model, "software": software},
+                    )
+                )
 
-                if datetime_taken:
-                    report.add_record(ScanRecord(
-                        source="Временные метки (Timestamp)",
+            groups_checked += 1
+            if taken_at:
+                exif_found = True
+                report.add_record(
+                    ScanRecord(
+                        source="Временные метки",
                         category="Timeline",
                         status=RecordStatus.FOUND,
-                        title=f"Дата и время съемки: {datetime_taken}",
-                        details={"date_time_original": datetime_taken}
-                    ))
+                        title=f"Дата съёмки: {taken_at}",
+                        confidence="high",
+                        details={"date_time_original": taken_at},
+                    )
+                )
 
-                if software:
-                    report.add_record(ScanRecord(
-                        source="Программное обеспечение (Редактор)",
+            groups_checked += 1
+            if software:
+                exif_found = True
+                report.add_record(
+                    ScanRecord(
+                        source="Программное обеспечение",
                         category="Software",
                         status=RecordStatus.FOUND,
                         title=f"Редактор / ОС: {software}",
-                        details={"software": software}
-                    ))
+                        confidence="high",
+                        details={"software": software},
+                    )
+                )
 
-                # GPS Coordinates decoding
-                if gps_info:
-                    lat_ref = gps_info.get("GPSLatitudeRef", "N")
-                    lat_val = gps_info.get("GPSLatitude")
-                    lon_ref = gps_info.get("GPSLongitudeRef", "E")
-                    lon_val = gps_info.get("GPSLongitude")
-
-                    if lat_val and lon_val:
-                        lat = cls._convert_to_degrees(lat_val)
-                        if lat_ref != "N":
-                            lat = -lat
-                        
-                        lon = cls._convert_to_degrees(lon_val)
-                        if lon_ref != "E":
-                            lon = -lon
-
-                        maps_url = f"https://www.google.com/maps?q={lat},{lon}"
-                        osm_url = f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}"
-
-                        report.add_record(ScanRecord(
-                            source="GPS Геолокация (Координаты снимка)",
+            groups_checked += 1
+            if gps_info:
+                lat = self._to_degrees(gps_info.get("GPSLatitude"))
+                lon = self._to_degrees(gps_info.get("GPSLongitude"))
+                if lat is not None and lon is not None:
+                    if str(gps_info.get("GPSLatitudeRef", "N")).upper() != "N":
+                        lat = -lat
+                    if str(gps_info.get("GPSLongitudeRef", "E")).upper() != "E":
+                        lon = -lon
+                    exif_found = True
+                    maps_url = f"https://www.google.com/maps?q={lat},{lon}"
+                    report.add_record(
+                        ScanRecord(
+                            source="GPS-геолокация",
                             category="Geolocation",
                             url=maps_url,
                             status=RecordStatus.FOUND,
                             title=f"📍 Координаты: {lat:.6f}, {lon:.6f}",
+                            confidence="high",
                             details={
                                 "latitude": lat,
                                 "longitude": lon,
                                 "google_maps": maps_url,
-                                "openstreetmap": osm_url
-                            }
-                        ))
+                                "openstreetmap": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}",
+                            },
+                        )
+                    )
 
-            # 4. Reverse Image & Face Search Links (PimEyes, Yandex, Google)
-            report.add_record(ScanRecord(
-                source="PimEyes (AI Face Search)",
-                category="Face Recognition",
-                url="https://pimeyes.com/en",
-                status=RecordStatus.FOUND,
-                title="PimEyes — поиск похожих лиц и профилей в сети"
-            ))
+            if not exif_found:
+                report.add_record(
+                    ScanRecord(
+                        source="EXIF-метаданные",
+                        category="Image Specs",
+                        status=RecordStatus.NOT_FOUND,
+                        title="EXIF отсутствует",
+                        details={
+                            "why": (
+                                "Telegram удаляет EXIF при отправке изображения как «фото» (сжатие). "
+                                "Отправьте файл как «документ», чтобы сохранить метаданные."
+                            )
+                        },
+                    )
+                )
+                report.add_warning(
+                    "EXIF не найден. Если вы отправляли изображение как фото — Telegram вырезал метаданные; "
+                    "повторите отправку файлом (документом)."
+                )
 
-            report.add_record(ScanRecord(
-                source="Yandex Visual Search (Поиск по картинке)",
-                category="Reverse Image Search",
-                url="https://yandex.com/images/search?rpt=imageview",
-                status=RecordStatus.FOUND,
-                title="Яндекс.Картинки — глубокий поиск лиц и объектов в СНГ"
-            ))
+            # Reverse-image pivots: links, not findings (audit Phase 2.5).
+            for source, url, title in (
+                ("PimEyes", "https://pimeyes.com/en", "Ручная проверка: поиск лиц (нужна загрузка файла вручную)"),
+                ("Yandex Images", "https://yandex.com/images/", "Ручная проверка: обратный поиск изображения"),
+                ("Google Lens", "https://images.google.com/", "Ручная проверка: обратный поиск изображения"),
+            ):
+                report.add_record(
+                    ScanRecord(
+                        source=source,
+                        category="Reverse Image Search",
+                        url=url,
+                        status=RecordStatus.EXTERNAL_LINK,
+                        title=title,
+                    )
+                )
 
-            report.add_record(ScanRecord(
-                source="Google Lens / Images",
-                category="Reverse Image Search",
-                url="https://images.google.com/",
-                status=RecordStatus.FOUND,
-                title="Google Images & Lens — глобальный визуальный поиск"
-            ))
+        except UnidentifiedImageError:
+            report.error_message = "Не удалось распознать формат изображения."
+        except Image.DecompressionBombError as exc:
+            logger.warning("Decompression bomb blocked: %s", exc)
+            report.error_message = "Изображение отклонено: слишком большое разрешение (защита от decompression bomb)."
+        except OSError as exc:
+            logger.info("EXIF parsing failed: %s", exc)
+            report.error_message = f"Ошибка разбора изображения: {exc}"
+        finally:
+            Image.MAX_IMAGE_PIXELS = previous_limit
 
-        except Exception as e:
-            report.error_message = f"Ошибка разбора EXIF метаданных: {str(e)}"
-
-        report.execution_time_seconds = round(time.time() - start_time, 2)
+        report.total_scanned = groups_checked
+        report.metadata["exif_present"] = exif_found
+        report.execution_time_seconds = round(time.time() - started, 2)
         return report

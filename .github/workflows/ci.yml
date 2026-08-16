@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"   # weekly dependency audit
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -U pip
+          pip install -r requirements-dev.txt
+          pip install -e .
+
+      - name: Lint (ruff)
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Type check (mypy)
+        run: mypy core modules bot
+
+      - name: Tests (offline, no network-marked tests)
+        env:
+          BOT_TOKEN: "123456:CI"
+          LOG_LEVEL: WARNING
+        run: pytest -p no:cacheprovider
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install audit tooling
+        run: |
+          python -m pip install -U pip
+          pip install pip-audit==2.9.0
+
+      - name: Dependency vulnerabilities (pip-audit)
+        run: pip-audit -r requirements.txt --progress-spinner off
+
+      - name: Static security scan (ruff bandit rules)
+        run: |
+          pip install ruff==0.14.4
+          ruff check --select S .
+
+      - name: Fail if .env is committed
+        run: |
+          if git ls-files --error-unmatch .env 2>/dev/null; then
+            echo "::error::.env must never be committed"
+            exit 1
+          fi
+          echo "no .env in the repository"
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -f docker/Dockerfile -t osint-bot:ci .
+
+      - name: Verify the image runs as non-root
+        run: |
+          user=$(docker run --rm osint-bot:ci id -un)
+          echo "container user: $user"
+          test "$user" = "app"
+
+      - name: Verify .env is not baked into the image
+        run: |
+          if docker run --rm osint-bot:ci test -f /app/.env; then
+            echo "::error::.env leaked into the image"
+            exit 1
+          fi
+          echo ".env absent from image"
+
+      - name: Verify the bot module imports inside the image
+        run: docker run --rm -e BOT_TOKEN=123:ci osint-bot:ci python -c "import bot.main; print('import ok')"
+
+      - name: Validate compose file
+        run: |
+          echo "REDIS_PASSWORD=ci-placeholder" > .env
+          echo "BOT_TOKEN=123:ci" >> .env
+          docker compose config >/dev/null
+          echo "compose config valid"

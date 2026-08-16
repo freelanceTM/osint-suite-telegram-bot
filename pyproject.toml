@@ -1,0 +1,80 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "osint-suite-telegram-bot"
+version = "3.0.0"
+description = "OSINT Suite Telegram Bot — modular OSINT platform (username, email, domain, phone, EXIF)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+dependencies = [
+    "aiogram==3.30.0",
+    "pydantic==2.13.4",
+    "pydantic-settings==2.7.1",
+    "aiohttp==3.14.3",
+    "python-dotenv==1.2.2",
+    "dnspython==2.8.0",
+    "phonenumbers==9.0.37",
+    "Pillow==12.3.0",
+    "beautifulsoup4==4.14.2",
+    "SQLAlchemy==2.0.44",
+    "aiosqlite==0.21.0",
+    "alembic==1.16.5",
+    "redis==6.4.0",
+]
+
+[project.optional-dependencies]
+engines = ["sherlock-project==0.16.0", "holehe==1.61"]
+dev = [
+    "pytest==8.4.2",
+    "pytest-asyncio==1.2.0",  # HTTP mocking: tests/http_mock.py (aioresponses is incompatible with aiohttp>=3.14)
+    "ruff==0.14.4",
+    "mypy==1.18.2",
+    "pip-audit==2.9.0",
+]
+
+[project.scripts]
+osint-bot = "bot.main:run"
+
+[tool.setuptools]
+packages = ["bot", "bot.handlers", "bot.keyboards", "core", "modules"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-q --strict-markers -m \"not network\""
+markers = [
+    "network: tests that require real internet access (deselected by default)",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "S", "UP", "ASYNC"]
+ignore = [
+    "E501",    # line length handled by formatter
+    "S101",    # asserts are fine in tests
+    "B008",
+    "UP042",   # `str, Enum` is required for pydantic v2 value serialisation
+    "ASYNC109",# explicit `timeout` parameter is part of our HTTP helper's API
+    "ASYNC230",# small, bounded reads of files produced by our own subprocesses
+    "S105",    # "bot_token" attribute name is not a hardcoded secret
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]
+
+[tool.mypy]
+# No `python_version` pin: mypy then matches the interpreter it runs on.
+# (Pinning 3.11 made it parse 3.12+ stubs of transitive deps and abort.)
+ignore_missing_imports = true
+follow_imports = "silent"
+exclude = "(^|/)(tests|alembic)/"
+warn_unused_ignores = false
+disallow_untyped_defs = false
+no_implicit_optional = true
